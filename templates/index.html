@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FaceZoomApp</title>
+
+  <!--
+    MediaPipe CDN scripts — load order matters:
+      1. camera_utils  — wraps getUserMedia + drives the per-frame pipeline
+      2. drawing_utils — optional but listed for completeness / future overlays
+      3. hands         — 21-landmark hand skeleton detector
+      4. face_detection — lightweight face bounding-box detector
+  -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_detection/face_detection.js" crossorigin="anonymous"></script>
+
+  <style>
+    /* ── Reset & base ─────────────────────────────────── */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #0d0d0d;
+      color: #f0f0f0;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      gap: 16px;
+    }
+
+    h1 {
+      font-size: 1.25rem;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      color: #a0c4ff;
+    }
+
+    /* ── Loading overlay ──────────────────────────────── */
+    #loading-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(13, 13, 13, 0.92);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 20px;
+      z-index: 100;
+      transition: opacity 0.5s ease;
+    }
+    #loading-overlay.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .spinner {
+      width: 52px;
+      height: 52px;
+      border: 4px solid rgba(160, 196, 255, 0.2);
+      border-top-color: #a0c4ff;
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    #loading-text {
+      font-size: 0.95rem;
+      color: #a0c4ff;
+      letter-spacing: 0.03em;
+    }
+    #loading-error {
+      font-size: 0.85rem;
+      color: #ff8080;
+      max-width: 340px;
+      text-align: center;
+      display: none;
+    }
+
+    /* ── Video container ──────────────────────────────── */
+    #app-container {
+      position: relative;
+      width: 640px;
+      height: 480px;
+      overflow: hidden;          /* clips canvas when zoomed */
+      border-radius: 12px;
+      box-shadow: 0 8px 32px rgba(0,0,0,0.6);
+      background: #111;
+    }
+
+    /* Raw video feed — hidden; MediaPipe reads it as image source */
+    #input-video {
+      display: none;
+    }
+
+    /*
+      Output canvas: this is what the user sees.
+      - will-change: transform hints the GPU to promote to its own layer,
+        enabling smooth compositing during scale animations.
+      - transform-origin is set dynamically in JS to the face centre.
+    */
+    #output-canvas {
+      position: absolute;
+      top: 0; left: 0;
+      width: 640px;
+      height: 480px;
+      will-change: transform;
+      transform-origin: 50% 50%;   /* updated per-frame by face tracker */
+      transform: scale(1);
+      transition: none;            /* JS lerp handles smoothing, not CSS */
+    }
+
+    /* ── UI overlay badges ────────────────────────────── */
+    #ui-overlay {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      pointer-events: none;        /* doesn't block mouse/touch on canvas */
+      z-index: 10;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(6px);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 20px;
+      padding: 4px 12px;
+      font-size: 0.78rem;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .badge-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #666;
+      transition: background 0.3s ease;
+    }
+    .badge-dot.active  { background: #4cff91; }
+    .badge-dot.zooming { background: #ffd166; }
+
+    /* ── Instructions footer ─────────────────────────── */
+    #instructions {
+      font-size: 0.8rem;
+      color: #555;
+      text-align: center;
+      max-width: 640px;
+      line-height: 1.6;
+    }
+    #instructions span { color: #a0c4ff; }
+  </style>
+</head>
+<body>
+
+  <!-- Loading / error overlay -->
+  <div id="loading-overlay">
+    <div class="spinner"></div>
+    <div id="loading-text">Initializing models…</div>
+    <div id="loading-error"></div>
+  </div>
+
+  <h1>FaceZoomApp</h1>
+
+  <!-- Main camera + canvas container -->
+  <div id="app-container">
+    <!-- Hidden video element used as image source by MediaPipe -->
+    <video id="input-video" playsinline></video>
+
+    <!-- Visible canvas; we draw mirrored webcam frames here then scale it -->
+    <canvas id="output-canvas" width="640" height="480"></canvas>
+
+    <!-- Status badges rendered on top of the canvas -->
+    <div id="ui-overlay">
+      <div class="badge">
+        <div class="badge-dot" id="zoom-dot"></div>
+        <span id="zoom-display">Zoom: 1.0×</span>
+      </div>
+      <div class="badge">
+        <div class="badge-dot" id="hand-dot"></div>
+        <span id="hand-status">Hand: not detected</span>
+      </div>
+      <div class="badge">
+        <div class="badge-dot" id="face-dot"></div>
+        <span id="face-status">Face: not detected</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="instructions">
+    <span>Pinch</span> thumb + index finger to zoom in &nbsp;·&nbsp;
+    <span>Spread</span> to zoom out &nbsp;·&nbsp;
+    Zoom anchors to your <span>face centre</span>
+  </div>
+
+  <script>
+    "use strict";
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // DOM references
+    // ─────────────────────────────────────────────────────────────────────────
+    const videoEl        = document.getElementById("input-video");
+    const canvasEl       = document.getElementById("output-canvas");
+    const ctx            = canvasEl.getContext("2d");
+    const loadingOverlay = document.getElementById("loading-overlay");
+    const loadingText    = document.getElementById("loading-text");
+    const loadingError   = document.getElementById("loading-error");
+
+    const zoomDisplay = document.getElementById("zoom-display");
+    const zoomDot     = document.getElementById("zoom-dot");
+    const handStatus  = document.getElementById("hand-status");
+    const handDot     = document.getElementById("hand-dot");
+    const faceStatus  = document.getElementById("face-status");
+    const faceDot     = document.getElementById("face-dot");
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Application state
+    // ─────────────────────────────────────────────────────────────────────────
+    const state = {
+      // Zoom values — targetZoom is set by gesture logic; currentZoom is the
+      // smoothly interpolated value actually applied to the canvas each frame.
+      targetZoom:  1.0,
+      currentZoom: 1.0,
+
+      // transform-origin of the canvas in CSS percentages, anchored to face.
+      // Starts centred; updated each frame the face detector fires.
+      faceOriginX: 50.0,
+      faceOriginY: 50.0,
+
+      // Detection flags used by the UI badge updater
+      handDetected: false,
+      faceDetected: false,
+
+      // Debounce counters: a gesture must hold for MIN_HOLD_FRAMES consecutive
+      // frames before we commit a zoom direction change. This prevents jitter
+      // when the hand hovers near the threshold boundary.
+      pinchHoldFrames:  0,
+      spreadHoldFrames: 0,
+
+      // Active zoom direction: "in" | "out" | null
+      // Held while the gesture is maintained so zoom accumulates per-frame.
+      zoomDirection: null,
+
+      // Readiness flags — overlay hides only when both models have fired once.
+      handsReady: false,
+      faceReady:  false,
+    };
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Gesture / zoom constants
+    // ─────────────────────────────────────────────────────────────────────────
+
+    // Normalised distance (0–1) between thumb tip (landmark 4) and index tip
+    // (landmark 8) that defines pinch vs. spread.
+    // Tweak these if detection feels too sensitive / sluggish on your screen.
+    const PINCH_CLOSE_THRESHOLD = 0.06;   // below this → pinching
+    const PINCH_OPEN_THRESHOLD  = 0.12;   // above this → spreading
+
+    // How many consecutive frames a gesture must hold before zoom direction changes.
+    const MIN_HOLD_FRAMES = 3;
+
+    // Zoom accumulated per-frame while a gesture is held (60 fps ≈ 0.05/frame).
+    const ZOOM_STEP = 0.05;
+
+    // Absolute zoom bounds
+    const ZOOM_MIN = 1.0;
+    const ZOOM_MAX = 3.0;
+
+    // Lerp factor applied each animation frame to smoothly chase targetZoom.
+    // Lower = smoother but laggier; higher = snappier but can feel jerky.
+    const ZOOM_LERP   = 0.10;
+
+    // Lerp factor for the face-origin position interpolation.
+    const ORIGIN_LERP = 0.15;
+
+    // How quickly targetZoom drifts back to 1.0 when no hand is present.
+    const ZOOM_DECAY  = 0.02;
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Helper — Euclidean distance between two normalised MediaPipe landmarks
+    // ─────────────────────────────────────────────────────────────────────────
+    function landmarkDist(a, b) {
+      const dx = a.x - b.x;
+      const dy = a.y - b.y;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // MediaPipe Hands callback
+    // Called once per camera frame with the detected hand landmarks.
+    // ─────────────────────────────────────────────────────────────────────────
+    function onHandsResults(results) {
+      // Draw the current video frame to the canvas (mirrored for selfie feel)
+      ctx.save();
+      ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+      ctx.translate(canvasEl.width, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(results.image, 0, 0, canvasEl.width, canvasEl.height);
+      ctx.restore();
+
+      // Mark hands model as ready on first successful callback
+      if (!state.handsReady) {
+        state.handsReady = true;
+        checkModelsReady();
+      }
+
+      if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+        // No hand in frame — clear detection state and let zoom decay to 1.0
+        state.handDetected    = false;
+        state.zoomDirection   = null;
+        state.pinchHoldFrames  = 0;
+        state.spreadHoldFrames = 0;
+        return;
+      }
+
+      state.handDetected = true;
+
+      // Use the first detected hand only (index 0)
+      const landmarks = results.multiHandLandmarks[0];
+
+      // Landmarks 4 = thumb tip, 8 = index finger tip (MediaPipe convention)
+      const thumbTip = landmarks[4];
+      const indexTip = landmarks[8];
+
+      // Euclidean distance in normalised coordinate space (0–1 range)
+      const dist = landmarkDist(thumbTip, indexTip);
+
+      // ── Debounced gesture state machine ──────────────────────────────────
+      if (dist < PINCH_CLOSE_THRESHOLD) {
+        // Fingers are close together → potential pinch-in
+        state.pinchHoldFrames++;
+        state.spreadHoldFrames = 0;
+
+        if (state.pinchHoldFrames >= MIN_HOLD_FRAMES) {
+          state.zoomDirection = "in";
+        }
+      } else if (dist > PINCH_OPEN_THRESHOLD) {
+        // Fingers are spread apart → potential pinch-out
+        state.spreadHoldFrames++;
+        state.pinchHoldFrames = 0;
+
+        if (state.spreadHoldFrames >= MIN_HOLD_FRAMES) {
+          state.zoomDirection = "out";
+        }
+      } else {
+        // Ambiguous middle zone — maintain current direction, reset counters
+        state.pinchHoldFrames  = 0;
+        state.spreadHoldFrames = 0;
+        // zoomDirection intentionally NOT cleared — holds last committed direction
+      }
+
+      // Accumulate zoom target based on confirmed direction
+      if (state.zoomDirection === "in") {
+        state.targetZoom = Math.min(state.targetZoom + ZOOM_STEP, ZOOM_MAX);
+      } else if (state.zoomDirection === "out") {
+        state.targetZoom = Math.max(state.targetZoom - ZOOM_STEP, ZOOM_MIN);
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // MediaPipe Face Detection callback
+    // Called once per camera frame with detected face bounding boxes.
+    // ─────────────────────────────────────────────────────────────────────────
+    function onFaceResults(results) {
+      // Mark face model as ready on first successful callback
+      if (!state.faceReady) {
+        state.faceReady = true;
+        checkModelsReady();
+      }
+
+      if (!results.detections || results.detections.length === 0) {
+        state.faceDetected = false;
+        // Face lost — don't snap origin; let it hold its last known position
+        return;
+      }
+
+      state.faceDetected = true;
+
+      // Use the first detected face's bounding box
+      const box = results.detections[0].boundingBox;
+
+      /*
+        MediaPipe FaceDetection returns a RelativeBoundingBox with:
+          xCenter, yCenter  — normalised centre of the box (0–1 range)
+          width, height     — normalised size
+
+        We map these to CSS percentage values so they plug directly into
+        `transform-origin`, which accepts "X% Y%" syntax.
+
+        Note: the video is drawn mirrored (flipped horizontally), so we
+        mirror the X coordinate: mirroredX = 1 - xCenter.
+      */
+      const rawX   = 1.0 - box.xCenter;   // mirror to match flipped canvas
+      const rawY   = box.yCenter;
+      const newOriginX = rawX * 100;       // convert 0–1 → 0–100 (CSS %)
+      const newOriginY = rawY * 100;
+
+      // Smoothly interpolate toward the new face position (prevents jarring
+      // snaps when the face moves quickly or detection briefly wavers).
+      state.faceOriginX += (newOriginX - state.faceOriginX) * ORIGIN_LERP;
+      state.faceOriginY += (newOriginY - state.faceOriginY) * ORIGIN_LERP;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Animation loop — runs every frame via requestAnimationFrame
+    // Applies the interpolated zoom + origin to the canvas element.
+    // ─────────────────────────────────────────────────────────────────────────
+    function animationLoop() {
+      // ── Zoom decay when hand is absent ─────────────────────────────────
+      if (!state.handDetected && state.targetZoom > ZOOM_MIN) {
+        // Gradually return to 1× rather than snapping, for a natural feel
+        state.targetZoom = Math.max(state.targetZoom - ZOOM_DECAY, ZOOM_MIN);
+      }
+
+      // ── Lerp currentZoom toward targetZoom ─────────────────────────────
+      // Linear interpolation: current += (target - current) * factor
+      // This creates an ease-out effect: fast at first, decelerates near target.
+      state.currentZoom += (state.targetZoom - state.currentZoom) * ZOOM_LERP;
+
+      // Snap to 1.0 if extremely close to avoid infinite approach
+      if (Math.abs(state.currentZoom - state.targetZoom) < 0.001) {
+        state.currentZoom = state.targetZoom;
+      }
+
+      // ── Apply CSS transform ─────────────────────────────────────────────
+      // transform-origin anchors the scale to the face centre so the zoom
+      // keeps the face in frame rather than zooming from the canvas corner.
+      canvasEl.style.transformOrigin =
+        `${state.faceOriginX.toFixed(1)}% ${state.faceOriginY.toFixed(1)}%`;
+      canvasEl.style.transform = `scale(${state.currentZoom.toFixed(4)})`;
+
+      // ── Update UI badges ────────────────────────────────────────────────
+      updateUI();
+
+      requestAnimationFrame(animationLoop);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // UI badge updater
+    // ─────────────────────────────────────────────────────────────────────────
+    function updateUI() {
+      const zoomVal = state.currentZoom.toFixed(1);
+      zoomDisplay.textContent = `Zoom: ${zoomVal}×`;
+
+      // Zoom dot glows yellow while actively zooming away from 1.0×
+      const isZooming = Math.abs(state.currentZoom - 1.0) > 0.05;
+      zoomDot.className = "badge-dot" + (isZooming ? " zooming" : "");
+
+      if (state.handDetected) {
+        handStatus.textContent = "Hand: detected";
+        handDot.className = "badge-dot active";
+      } else {
+        handStatus.textContent = "Hand: not detected";
+        handDot.className = "badge-dot";
+      }
+
+      if (state.faceDetected) {
+        faceStatus.textContent = "Face: detected";
+        faceDot.className = "badge-dot active";
+      } else {
+        faceStatus.textContent = "Face: not detected";
+        faceDot.className = "badge-dot";
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Loading overlay helpers
+    // ─────────────────────────────────────────────────────────────────────────
+    function checkModelsReady() {
+      if (state.handsReady && state.faceReady) {
+        // Both models have fired at least one frame → hide the overlay
+        loadingOverlay.classList.add("hidden");
+      }
+    }
+
+    function showError(msg) {
+      loadingText.style.display = "none";
+      document.querySelector(".spinner").style.display = "none";
+      loadingError.textContent = msg;
+      loadingError.style.display = "block";
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // MediaPipe model initialisation
+    // ─────────────────────────────────────────────────────────────────────────
+
+    // Hands model
+    // minDetectionConfidence / minTrackingConfidence balance accuracy vs speed.
+    const hands = new Hands({
+      locateFile: (file) =>
+        `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
+    });
+    hands.setOptions({
+      maxNumHands: 1,               // track one hand for simpler pinch logic
+      modelComplexity: 1,           // 0=lite, 1=full — full more accurate
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.5,
+    });
+    hands.onResults(onHandsResults);
+
+    // Face Detection model
+    // model=0 is the short-range model (< 2 m), best for webcam selfie use.
+    const faceDetection = new FaceDetection({
+      locateFile: (file) =>
+        `https://cdn.jsdelivr.net/npm/@mediapipe/face_detection/${file}`,
+    });
+    faceDetection.setOptions({
+      model: "short",               // short-range model suited for webcam
+      minDetectionConfidence: 0.6,
+    });
+    faceDetection.onResults(onFaceResults);
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Camera setup — MediaPipe Camera utility drives the per-frame pipeline.
+    // It calls onFrame at the video's native frame rate (typically 30 fps).
+    // ─────────────────────────────────────────────────────────────────────────
+    async function startCamera() {
+      try {
+        // Request camera access — facingMode "user" selects the front camera.
+        // We pass the stream to the hidden video element; MediaPipe Camera
+        // utility then reads frames from it.
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: 640, height: 480 },
+          audio: false,
+        });
+        videoEl.srcObject = stream;
+
+        const camera = new Camera(videoEl, {
+          onFrame: async () => {
+            // Both detectors share the same video frame each tick.
+            // Running them sequentially keeps code simple; total latency
+            // is typically < 16 ms on modern hardware.
+            await hands.send({ image: videoEl });
+            await faceDetection.send({ image: videoEl });
+          },
+          width: 640,
+          height: 480,
+        });
+
+        await camera.start();
+
+        // Kick off the RAF animation loop after the camera is running
+        requestAnimationFrame(animationLoop);
+
+      } catch (err) {
+        console.error("Camera error:", err);
+
+        if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+          showError(
+            "Camera permission denied. Please allow camera access in your " +
+            "browser settings and reload the page."
+          );
+        } else if (err.name === "NotFoundError" || err.name === "DevicesNotFoundError") {
+          showError(
+            "No camera found. Please connect a webcam and reload the page."
+          );
+        } else {
+          showError(`Camera error: ${err.message || err.name}`);
+        }
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Entry point
+    // ─────────────────────────────────────────────────────────────────────────
+    window.addEventListener("DOMContentLoaded", () => {
+      startCamera();
+    });
+  </script>
+</body>
+</html>
