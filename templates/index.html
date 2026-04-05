@@ -529,10 +529,18 @@
         // Request camera access — facingMode "user" selects the front camera.
         // We pass the stream to the hidden video element; MediaPipe Camera
         // utility then reads frames from it.
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: "user", width: 640, height: 480 },
-          audio: false,
-        });
+        // Use "ideal" constraints so the browser picks the closest supported
+        // resolution rather than failing hard if 640×480 is unavailable.
+        let stream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+            audio: false,
+          });
+        } catch (_) {
+          // Fallback: drop all constraints and just grab any available camera
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        }
         videoEl.srcObject = stream;
 
         const camera = new Camera(videoEl, {
